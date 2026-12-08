@@ -37,6 +37,7 @@ class NetworkClient:
         return self.__connected
 
     # תוספת: שליחת בקשה בודדת וקבלת תשובה תחת מנעול, עם טיפול ב-timeout וניתוקים (לשימוש Gradio והמסוף)
+
     def request(self, message: ProtocolMessage) -> ProtocolMessage:
         with self.__lock:
             if not self.__connected:
@@ -47,22 +48,28 @@ class NetworkClient:
                 response = Protocol.receive(self.__sock)
 
                 if response is None:
-                    self.close()
                     raise ConnectionError("Server closed the connection")
+
+                if response.command == "BYE":
+                    self.__close_unlocked()
 
                 return response
 
             except (socket.timeout, OSError, ProtocolError):
-                self.close()
+                self.__close_unlocked()
                 raise
 
-    # תוספת: סגירת השקע בבטחה ועדכון מצב החיבור ל-False
-    def close(self):
+    def __close_unlocked(self):
         self.__connected = False
         try:
             self.__sock.close()
         except OSError:
             pass
+
+    def close(self):
+        with self.__lock:
+            self.__close_unlocked()
+
 
     def run(self):
         try:

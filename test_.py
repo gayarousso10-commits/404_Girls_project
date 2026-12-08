@@ -511,8 +511,11 @@ def test_21_network_client_thread_safe_concurrent_requests(server):
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(5)]
         for t in threads:
             t.start()
+
         for t in threads:
-            t.join()
+            t.join(timeout=15)
+
+        assert all(not t.is_alive() for t in threads), "Threads did not finish"
 
         assert not errors
         assert len(results) == 5
@@ -536,3 +539,31 @@ def test_22_gradio_on_unload_cleans_session(server):
     _call_gradio_method(ui, "on_unload", req)
     time.sleep(0.2)
     assert server.client_count() == 0
+
+
+def test_23_bye_updates_connection_state(server):
+    client = NetworkClient(IP, PORT)
+    try:
+        response = client.request(ProtocolMessage("EXIT"))
+        assert response.command == "BYE"
+        assert client.connected is False
+    finally:
+        client.close()
+
+
+def test_24_response_commands_rejected_as_requests():
+    for command in ["PONG", "BYE", "ERROR"]:
+        with pytest.raises(ProtocolError):
+            ProtocolMessage.from_user_input(command)
+
+
+def test_25_close_updates_connection_state(server):
+    client = NetworkClient(IP, PORT)
+    try:
+        client.close()
+        assert client.connected is False
+
+        with pytest.raises(ConnectionError):
+            client.request(ProtocolMessage("PING"))
+    finally:
+        client.close()

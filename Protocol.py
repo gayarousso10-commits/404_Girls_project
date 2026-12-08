@@ -9,8 +9,13 @@ class Protocol:
     HEADER_SIZE = 4
     BYTE_ORDER: Literal["little", "big"] = "big"
     MAX_LENGTH = 1024 * 1024  # 1MB
+
+
+    REQUEST_COMMANDS = ["PING", "ECHO", "TIME", "EXIT", "CLIENTS"]
+    RESPONSE_COMMANDS = ["PONG", "ECHO", "TIME", "CLIENTS", "BYE", "ERROR"]
     COMMANDS = ["PING", "ECHO", "TIME", "EXIT", "CLIENTS", "ERROR", "PONG", "BYE"]
     COMMANDS_WITH_DATA = ["ECHO"]
+
 
     @staticmethod
     def _recv_exact(sock, n):

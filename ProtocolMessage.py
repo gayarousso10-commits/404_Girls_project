@@ -1,5 +1,4 @@
-from Protocol import Protocol, ProtocolError
-
+from Protocol import ProtocolError
 
 class ProtocolMessage:
     """מחלקת המייצגת הודעה בפרוטוקול התקשורת של CyberVault.
@@ -8,8 +7,7 @@ class ProtocolMessage:
 
     SEPARATOR = "|"
     ENCODING = "utf-8"
-    VALID_COMMANDS = set(Protocol.COMMANDS)
-
+    VALID_COMMANDS = {"TIME", "ECHO", "PING", "EXIT", "CLIENTS", "ERROR", "PONG", "BYE"}
     def __init__(self, command, data=""):
         if not isinstance(command, str):
             raise ProtocolError("Command must be a string")
@@ -68,8 +66,11 @@ class ProtocolMessage:
         except ProtocolError as e:
             raise ProtocolError(f"Error while parsing message: {e}") from e
 
+
     @classmethod
     def from_user_input(cls, line):
+        from Protocol import Protocol
+
         if not isinstance(line, str):
             raise ProtocolError("User input must be a string")
 
@@ -83,15 +84,11 @@ class ProtocolMessage:
         command = parts[0]
         data = parts[1] if len(parts) > 1 else ""
 
-        upper_cmd = command.upper()
+        if command.upper() not in Protocol.REQUEST_COMMANDS:
+            raise ProtocolError(f"Invalid request command: '{command}'")
 
-        # בדיקה 1: אם הפקודה דורשת נתונים (כמו ECHO), אבל data ריק -> שגיאה!
-        if upper_cmd in Protocol.COMMANDS_WITH_DATA and not data:
-            raise ProtocolError(f"Command '{upper_cmd}' requires data")
-
-        # בדיקה 2: אם הפקודה לא דורשת נתונים (כמו PING), אבל המשתמש כן כתב משהו -> שגיאה!
-        if upper_cmd not in Protocol.COMMANDS_WITH_DATA and data:
-            raise ProtocolError(f"Command '{upper_cmd}' does not accept data")
+        if command.upper() in Protocol.COMMANDS_WITH_DATA and not data.strip():
+            raise ProtocolError("Command requires data")
 
         return cls(command, data)
 
