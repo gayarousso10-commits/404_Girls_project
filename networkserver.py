@@ -1,4 +1,5 @@
 import socket
+import threading
 from threading import Lock
 from ClientHandler import ClientHandler
 
@@ -12,6 +13,7 @@ class NetworkServer:
         self.__port = port
         self.__running = False
         self.__shutdown_done = False
+        self.__server_thread: threading.Thread | None = None
 
         self.__server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -30,6 +32,7 @@ class NetworkServer:
 
     def start(self):
         """הפעלת השרת בלולאת accept לקבלת חיבורים מרובים במקביל."""
+        self.__server_thread = threading.current_thread()
         self.__running = True
         try:
             while self.__running:
@@ -77,16 +80,34 @@ class NetworkServer:
             self.__shutdown_done = True
             handlers_copy = list(self.__handlers)
 
+        # סגירת תקשורת מלאה (shutdown + close) כדי לשחרר את שקע ההאזנה מיידית
         try:
-            self.__server.close()
+            self.__server.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+        finally:
+            try:
+                self.__server.close()
+            except OSError:
+                pass
 
         for handler in handlers_copy:
             handler.stop()
 
         for handler in handlers_copy:
             handler.join(timeout=3.0)
+            if handler.is_alive():
+                print(f"Warning: handler thread {handler.name} failed to terminate within timeout.")
+
+        # אם shutdown נקרא מתהליכון חיצוני (למשל בבדיקות), נמתין גם לסיום תהליכון השרת
+        if (
+            self.__server_thread is not None
+            and self.__server_thread is not threading.current_thread()
+            and self.__server_thread.is_alive()
+        ):
+            self.__server_thread.join(timeout=3.0)
+            if self.__server_thread.is_alive():
+                print(f"Warning: server thread {self.__server_thread.name} failed to terminate within timeout.")
 
         print("Server says bye")
 

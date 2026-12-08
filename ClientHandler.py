@@ -98,6 +98,10 @@ class ClientHandler(threading.Thread):
         """עצירת ה-Thread ושחרור מיידי של recv חסום."""
         self.__is_running = False
         try:
+            self.__sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
             self.__sock.close()
         except OSError:
             pass
