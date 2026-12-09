@@ -2,16 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from folder_utils import normalize_folder_path
-
-try:
-    from permission_operations import can_download as _external_can_download
-except ImportError:
-    _external_can_download = None
+from models import VaultFile
+from permission_operations import can_download
 
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MiB
 
@@ -32,12 +30,12 @@ def validate_file_bytes(data: bytes) -> int:
 
 def upload_file(
     session: Session,
-    vault_file_cls: Any,
     owner_id: int,
     source_path: str | Path,
     folder_path: str = "/",
     auto_commit: bool = False,
-):
+    vault_file_cls: Any = VaultFile,
+) -> VaultFile:
     """
     קורא קובץ מקומי כ-bytes (ללא שמירת תיקיות פיזיות בשרת),
     מאמת גודל (0 < size <= 5 MiB), מנרמל נתיב לוגי ויוצר רשומת VaultFile.
@@ -69,49 +67,22 @@ def upload_file(
         raise
 
 
-def _fallback_can_download(
-    session: Session,
-    file_permission_cls: Any | None,
-    vault_file: Any,
-    actor_user_id: int,
-) -> bool:
-    """בדיקת גיבוי מקומית אם permission_operations אינו מיובא."""
-    if vault_file.owner_id == actor_user_id:
-        return True
-
-    if file_permission_cls is None:
-        return False
-
-    stmt = select(file_permission_cls).where(
-        file_permission_cls.file_id == vault_file.id,
-        file_permission_cls.user_id == actor_user_id,
-    )
-    perm = session.execute(stmt).scalar_one_or_none()
-    return bool(perm is not None and getattr(perm, "can_download", False))
-
-
 def download_file(
     session: Session,
-    vault_file_cls: Any,
     file_id: int,
     actor_user_id: int,
-    file_permission_cls: Any | None = None,
     output_path: str | Path | None = None,
+    vault_file_cls: Any = VaultFile,
 ) -> bytes:
     """
-    מאמת הרשאת הורדה דרך permission_operations.can_download ומחזיר את תוכן ה-BLOB כ-bytes.
+    מאמת בעלות או הרשאת can_download בצד השרת ומחזיר את תוכן ה-BLOB כ-bytes.
     אם ניתן output_path, כותב את הבתים לקובץ במצב 'wb'.
     """
     vault_file = session.get(vault_file_cls, file_id)
     if vault_file is None:
         raise LookupError(f"קובץ עם מזהה {file_id} לא נמצא")
 
-    if _external_can_download is not None:
-        allowed = _external_can_download(session, file_id, actor_user_id)
-    else:
-        allowed = _fallback_can_download(session, file_permission_cls, vault_file, actor_user_id)
-
-    if not allowed:
+    if not can_download(session, file_id, actor_user_id):
         raise PermissionError(f"למשתמש {actor_user_id} אין הרשאת הורדה לקובץ {file_id}")
 
     blob_bytes = bytes(vault_file.content)
@@ -123,11 +94,11 @@ def download_file(
 
 def rename_file(
     session: Session,
-    vault_file_cls: Any,
     file_id: int,
     new_name: str,
     auto_commit: bool = False,
-):
+    vault_file_cls: Any = VaultFile,
+) -> VaultFile:
     """מעדכן את original_name של הקובץ."""
     cleaned_name = new_name.strip() if new_name else ""
     if not cleaned_name:
@@ -150,11 +121,11 @@ def rename_file(
 
 def move_file(
     session: Session,
-    vault_file_cls: Any,
     file_id: int,
     new_folder_path: str,
     auto_commit: bool = False,
-):
+    vault_file_cls: Any = VaultFile,
+) -> VaultFile:
     """מעביר קובץ לתיקייה לוגית אחרת על ידי עדכון folder_path בלבד."""
     normalized_folder = normalize_folder_path(new_folder_path)
     vault_file = session.get(vault_file_cls, file_id)
@@ -172,11 +143,26 @@ def move_file(
         raise
 
 
+def list_files_in_folder(
+    session: Session,
+    folder_path: str,
+    vault_file_cls: Any = VaultFile,
+) -> list[VaultFile]:
+    """שולף את כל הקבצים בתיקייה לוגית מסוימת (לאחר נרמול folder_path)."""
+    normalized_folder = normalize_folder_path(folder_path)
+    stmt = (
+        select(vault_file_cls)
+        .where(vault_file_cls.folder_path == normalized_folder)
+        .order_by(vault_file_cls.id)
+    )
+    return list(session.scalars(stmt).all())
+
+
 def delete_file(
     session: Session,
-    vault_file_cls: Any,
     file_id: int,
     auto_commit: bool = False,
+    vault_file_cls: Any = VaultFile,
 ) -> bool:
     """מוחק רשומת קובץ מ-VaultFile ומחזיר True אם נמחקה."""
     vault_file = session.get(vault_file_cls, file_id)
