@@ -8,7 +8,13 @@ from sqlalchemy.orm import Session
 
 from folder_utils import normalize_folder_path
 
+try:
+    from permission_operations import can_download as _external_can_download
+except ImportError:
+    _external_can_download = None
+
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MiB
+
 
 def validate_file_bytes(data: bytes) -> int:
     """מוודא שהתוכן הבינארי אינו ריק ואינו חורג מ-5 MiB. מחזיר את הגודל בבתים."""
@@ -63,13 +69,13 @@ def upload_file(
         raise
 
 
-def _has_download_permission(
+def _fallback_can_download(
     session: Session,
     file_permission_cls: Any | None,
     vault_file: Any,
     actor_user_id: int,
 ) -> bool:
-    """בודק אם למשתמש יש בעלות על הקובץ או הרשאת can_download."""
+    """בדיקת גיבוי מקומית אם permission_operations אינו מיובא."""
     if vault_file.owner_id == actor_user_id:
         return True
 
@@ -93,14 +99,19 @@ def download_file(
     output_path: str | Path | None = None,
 ) -> bytes:
     """
-    מאמת בעלות או הרשאת can_download ומחזיר את תוכן ה-BLOB כ-bytes.
+    מאמת הרשאת הורדה דרך permission_operations.can_download ומחזיר את תוכן ה-BLOB כ-bytes.
     אם ניתן output_path, כותב את הבתים לקובץ במצב 'wb'.
     """
     vault_file = session.get(vault_file_cls, file_id)
     if vault_file is None:
         raise LookupError(f"קובץ עם מזהה {file_id} לא נמצא")
 
-    if not _has_download_permission(session, file_permission_cls, vault_file, actor_user_id):
+    if _external_can_download is not None:
+        allowed = _external_can_download(session, file_id, actor_user_id)
+    else:
+        allowed = _fallback_can_download(session, file_permission_cls, vault_file, actor_user_id)
+
+    if not allowed:
         raise PermissionError(f"למשתמש {actor_user_id} אין הרשאת הורדה לקובץ {file_id}")
 
     blob_bytes = bytes(vault_file.content)
