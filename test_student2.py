@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.orm import Session
 
 from database import enable_fk
@@ -17,7 +17,7 @@ from file_operations import (
     upload_file,
 )
 from folder_utils import normalize_folder_path
-from models import Base, FilePermission, User, VaultFile
+from models import Base, FilePermission
 from permission_operations import grant_permission
 from user_operations import create_user
 
@@ -53,7 +53,6 @@ def test_task3_upload_id_and_size(db_session: Session, tmp_path: Path) -> None:
 def test_task5_download_wb_rename_move_and_delete_cascade(db_session: Session, tmp_path: Path) -> None:
     owner = create_user(db_session, "owner_user", "hash_owner")
     allowed_user = create_user(db_session, "allowed_user", "hash_allowed")
-    denied_user = create_user(db_session, "denied_user", "hash_denied")
     db_session.flush()
 
     src = tmp_path / "original.bin"
@@ -139,3 +138,30 @@ def test_task7_zero_size_over_5mib_and_unauthorized_download(db_session: Session
 
     with pytest.raises(PermissionError):
         download_file(db_session, file_id=rec.id, actor_user_id=outsider.id)
+
+
+def test_task7_pragma_fk_on_and_non_owner_cannot_grant_permission(
+    db_session: Session, tmp_path: Path
+) -> None:
+    fk_status = db_session.execute(text("PRAGMA foreign_keys")).scalar_one()
+    assert fk_status == 1
+
+    owner = create_user(db_session, "owner_grant", "hash_og")
+    non_owner = create_user(db_session, "non_owner_grant", "hash_nog")
+    target = create_user(db_session, "target_grant", "hash_tg")
+    db_session.flush()
+
+    f = tmp_path / "private.txt"
+    f.write_bytes(b"private data")
+    rec = upload_file(db_session, owner_id=owner.id, source_path=f)
+    db_session.commit()
+
+    with pytest.raises(PermissionError):
+        grant_permission(
+            db_session,
+            actor_user_id=non_owner.id,
+            file_id=rec.id,
+            target_user_id=target.id,
+            can_view=True,
+            can_download=True,
+        )
