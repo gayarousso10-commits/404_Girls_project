@@ -10,23 +10,27 @@ from networkclient import NetworkClient
 class GradioClientUI:
     """ממשק משתמש גרפי רב-משתמשים בדפדפן עבור לקוח תקשורת TCP."""
 
-    # פקודות שהמשתמש רשאי לבחור (מסנן תשובות מערכת פנימיות כמו PONG,"BYE", ERROR)
-    USER_COMMANDS = [
-        cmd for cmd in Protocol.COMMANDS
-        if cmd not in ("PONG","BYE", "ERROR")
-
-    ]
+    # תמיכה בהפרדת REQUEST_COMMANDS (סעיף 8) עם תאימות אחורה ל-COMMANDS
+    USER_COMMANDS = list(
+        getattr(
+            Protocol,
+            "REQUEST_COMMANDS",
+            [cmd for cmd in Protocol.COMMANDS if cmd not in ("PONG", "BYE", "ERROR")]
+        )
+    )
 
     def __init__(self, ip: str = "127.0.0.1", port: int = 8000):
-        """שמירת הגדרות ברירת מחדל, יצירת מילון לקוחות ומנעול ובניית ה-UI."""
+        """שמירת הגדרות ברירת מחדל, יצירת מילון לקוחות ומנעולים ובניית ה-UI."""
         self.__default_ip: str = ip
         self.__default_port: int = port
         self.__clients: dict[str, NetworkClient] = {}
+        self.__session_locks: dict[str, threading.Lock] = {}
         self.__lock: threading.Lock = threading.Lock()
+        self.__theme, self.__css = self.__build_style()
         self.demo: gr.Blocks = self.__build()
 
-    def launch(self, **kwargs):
-        """הפעלת ממשק Gradio בעיצוב Cyber / Top Secret כהה וזוהר."""
+    def __build_style(self):
+        """בניית ה-Theme וה-CSS עבור ממשק Gradio."""
         cyber_theme = gr.themes.Base(
             primary_hue="emerald",
             secondary_hue="cyan",
@@ -108,7 +112,7 @@ class GradioClientUI:
             height: auto !important;
             min-height: 82px !important;
         }
-       /* כפתור Disconnect במצב לא פעיל (אדום כהה מעומעם) */
+        /* כפתור Disconnect במצב לא פעיל (אדום כהה מעומעם) */
         #disconnect-btn, #disconnect-btn > button, #disconnect-btn:disabled, #disconnect-btn > button:disabled {
             background: #ba6060 !important;
             background-color: #ba6060 !important;
@@ -130,43 +134,79 @@ class GradioClientUI:
             color: #ecfdf5 !important;
             border: 1px solid #10b98166 !important;
         }
+        /* עיצוב כפתור ניקוי הלוג */
+        #purge-btn, #purge-btn > button {
+            background: #0d1322 !important;
+            background-color: #0d1322 !important;
+            color: #94a3b8 !important;
+            border: 1px solid #10b98144 !important;
+        }
+        #purge-btn:hover, #purge-btn > button:hover {
+            background: #1e293b !important;
+            background-color: #1e293b !important;
+            color: #10b981 !important;
+            border: 1px solid #10b981 !important;
+        }
         """
-        self.demo.launch(theme=cyber_theme, css=cyber_css, **kwargs)
+        return cyber_theme, cyber_css
+
+    def launch(self, **kwargs):
+        """הפעלת ממשק Gradio בעיצוב Cyber / Top Secret כהה וזוהר."""
+        kwargs.setdefault("theme", self.__theme)
+        kwargs.setdefault("css", self.__css)
+        self.demo.launch(**kwargs)
 
     # -------------------------------------------------------------------------
-    # ניהול Session ולקוחות (Thread-Safe)
+    # ניהול Session ולקוחות (Thread-Safe + Per-Session Locking)
     # -------------------------------------------------------------------------
 
-    def __get_session_id(self, request: gr.Request | None) -> str:
-        """חילוץ מזהה ייחודי ללשונית הדפדפן מתוך אובייקט הבקשה."""
-        if request is not None and getattr(request, "session_hash", None):
-            return str(request.session_hash)
-        return "default_session"
+    def __get_session_id(self, request: gr.Request | None) -> str | None:
+        """חילוץ מזהה ייחודי ללשונית הדפדפן. מחזיר None אם אין מזהה תקין (סעיף 7)."""
+        if request is not None:
+            session_hash = getattr(request, "session_hash", None)
+            if isinstance(session_hash, str) and session_hash.strip():
+                return session_hash.strip()
+        return None
 
-    def __get_client(self, request: gr.Request | None) -> NetworkClient | None:
+    def __get_session_lock(self, session_id: str) -> threading.Lock:
+        """החזרת מנעול ייעודי עבור Session ספציפי לסנכרון פעולות מקבילות (סעיף 6)."""
+        with self.__lock:
+            lock = self.__session_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self.__session_locks[session_id] = lock
+            return lock
+
+    def __get_client(self, session_id: str) -> NetworkClient | None:
         """איתור אובייקט הלקוח המשויך ל-session נתון."""
-        session_id = self.__get_session_id(request)
         with self.__lock:
             return self.__clients.get(session_id)
 
-    def __remove_client(self, request: gr.Request | None):
+    def __remove_client(self, session_id: str, drop_lock: bool = False):
         """הסרת הלקוח של session מהמילון וסגירת החיבור שלו בבטחה."""
-        session_id = self.__get_session_id(request)
         with self.__lock:
             client = self.__clients.pop(session_id, None)
+            if drop_lock:
+                self.__session_locks.pop(session_id, None)
 
         if client is not None:
             client.close()
 
-    def __on_unload(self, request: gr.Request = None):
+    def __on_unload(self, request: gr.Request | None = None):
         """ניקוי משאבים אוטומטי בעת סגירת לשונית או רענון הדף."""
-        client = self.__get_client(request)
-        if client is not None and client.connected:
-            try:
-                client.request(ProtocolMessage("EXIT", ""))
-            except Exception:
-                pass
-        self.__remove_client(request)
+        session_id = self.__get_session_id(request)
+        if session_id is None:
+            return
+
+        session_lock = self.__get_session_lock(session_id)
+        with session_lock:
+            client = self.__get_client(session_id)
+            if client is not None and client.connected:
+                try:
+                    client.request(ProtocolMessage("EXIT", ""))
+                except Exception:
+                    pass
+            self.__remove_client(session_id, drop_lock=True)
 
     # -------------------------------------------------------------------------
     # ניהול היסטוריית צ'אט, תצוגת פקדים והודעות שגיאה
@@ -192,21 +232,29 @@ class GradioClientUI:
             return f"Network error: {error}"
         return f"Unexpected error: {error}"
 
+    def __data_placeholder(self, command: str | None, requires_data: bool) -> str:
+        """החזרת טקסט מנחה מתאים לשדה הדאטה בהתאם לפקודה."""
+        if not requires_data:
+            return "No data required for this command"
+        if command == "ECHO":
+            return "Enter text for ECHO..."
+        return f"Enter data for {command}..." if command else "Enter payload data..."
+
     def __view(
         self,
         history: list,
         client: NetworkClient | None,
-        command: str,
+        command: str | None,
         clear_data: bool = False,
         status_override: str | None = None
     ) -> list:
         """
         בניית רשימת העדכונים לכל רכיבי המסך בהתאם למצב החיבור והפקודה הנבחרת.
-        סדר הפלטים תואם לרשימת outputs ב-Gradio:
         [status_box, connect_btn, disconnect_btn, command_dd, data_tb, send_btn, chatbot]
         """
         is_connected = client is not None and client.connected
-        requires_data = command in Protocol.COMMANDS_WITH_DATA
+        requires_data = bool(command and command in Protocol.COMMANDS_WITH_DATA)
+        placeholder_text = self.__data_placeholder(command, requires_data)
 
         if status_override is not None:
             status_text = status_override
@@ -219,12 +267,12 @@ class GradioClientUI:
             data_update = gr.update(
                 interactive=(is_connected and requires_data),
                 value="",
-                placeholder="Enter text for ECHO..." if requires_data else "No data required for this command"
+                placeholder=placeholder_text
             )
         else:
             data_update = gr.update(
                 interactive=(is_connected and requires_data),
-                placeholder="Enter text for ECHO..." if requires_data else "No data required for this command"
+                placeholder=placeholder_text
             )
 
         return [
@@ -245,151 +293,195 @@ class GradioClientUI:
         self,
         ip: str,
         port: int | float,
-        command: str,
+        command: str | None,
         history: list,
         request: gr.Request
     ) -> list:
-        """יצירת חיבור TCP עצמאי עבור ה-session הנוכחי ועדכון המסך."""
+        """יצירת חיבור TCP עצמאי עבור ה-session הנוכחי עם מניעת כפילויות (סעיפים 6 ו-7)."""
         history = list(history) if history else []
-        existing_client = self.__get_client(request)
+        session_id = self.__get_session_id(request)
 
-        if existing_client is not None and existing_client.connected:
-            return self.__view(
-                history, existing_client, command,
-                status_override=f"Already connected to {ip}:{int(port)}"
-            )
-
-        # ניקוי חיבור ישן אם נותר במצב מנותק
-        self.__remove_client(request)
-
-        clean_ip = (ip or self.__default_ip).strip()
-        try:
-            clean_port = int(port)
-            if not (1 <= clean_port <= 65535):
-                raise ValueError("Port must be between 1 and 65535")
-        except (TypeError, ValueError):
-            err_msg = "Invalid port number. Please enter a port between 1 and 65535."
+        # סעיף 7: דחיית בקשה ללא מזהה Session תקין
+        if session_id is None:
+            err_msg = "Invalid or missing session ID. Please refresh the page and try again."
             history = self.__add(history, "assistant", f"⚠️ {err_msg}")
-            return self.__view(history, None, command, status_override=err_msg)
+            return self.__view(history, None, command, status_override="Disconnected (Invalid session)")
 
-        try:
-            new_client = NetworkClient(ip=clean_ip, port=clean_port)
-            session_id = self.__get_session_id(request)
-            with self.__lock:
-                self.__clients[session_id] = new_client
+        # סעיף 6: סנכרון פעולות מקבילות מאותו Session
+        session_lock = self.__get_session_lock(session_id)
+        with session_lock:
+            existing_client = self.__get_client(session_id)
+            if existing_client is not None and existing_client.connected:
+                return self.__view(
+                    history, existing_client, command,
+                    status_override=f"Already connected to {ip}:{int(port)}"
+                )
 
-            status_msg = f"Connected to {clean_ip}:{clean_port}"
-            return self.__view(history, new_client, command, clear_data=True, status_override=status_msg)
+            # ניקוי חיבור ישן אם נותר במצב מנותק
+            self.__remove_client(session_id)
 
-        except Exception as e:
-            err_desc = self.__describe(e)
-            history = self.__add(history, "assistant", f"⚠️ {err_desc}")
-            return self.__view(history, None, command, status_override=f"Disconnected ({err_desc})")
+            clean_ip = (ip or self.__default_ip).strip()
+            try:
+                clean_port = int(port)
+                if not (1 <= clean_port <= 65535):
+                    raise ValueError("Port must be between 1 and 65535")
+            except (TypeError, ValueError):
+                err_msg = "Invalid port number. Please enter a port between 1 and 65535."
+                history = self.__add(history, "assistant", f"⚠️ {err_msg}")
+                return self.__view(history, None, command, status_override=err_msg)
+
+            try:
+                new_client = NetworkClient(ip=clean_ip, port=clean_port)
+
+                # בדיקה חוזרת תחת מנעול למניעת דריסה ודליפת חיבורים במקרה של מרוץ
+                with self.__lock:
+                    race_client = self.__clients.get(session_id)
+                    if race_client is not None and race_client.connected:
+                        new_client.close()
+                        return self.__view(
+                            history, race_client, command,
+                            status_override=f"Already connected to {clean_ip}:{clean_port}"
+                        )
+                    self.__clients[session_id] = new_client
+
+                status_msg = f"Connected to {clean_ip}:{clean_port}"
+                return self.__view(history, new_client, command, clear_data=True, status_override=status_msg)
+
+            except Exception as e:
+                err_desc = self.__describe(e)
+                history = self.__add(history, "assistant", f"⚠️ {err_desc}")
+                return self.__view(history, None, command, status_override=f"Disconnected ({err_desc})")
 
     def __disconnect(
         self,
-        command: str,
+        command: str | None,
         history: list,
         request: gr.Request
     ) -> list:
         """שליחת פקודת EXIT, סגירת החיבור של ה-session ועדכון המסך."""
         history = list(history) if history else []
-        client = self.__get_client(request)
+        session_id = self.__get_session_id(request)
 
-        if client is not None and client.connected:
-            try:
-                exit_msg = ProtocolMessage("EXIT", "")
-                history = self.__add(history, "user", "EXIT")
-                reply = client.request(exit_msg)
-                history = self.__add(history, "assistant", f"{reply.command}: {reply.data}")
-            except Exception as e:
-                history = self.__add(history, "assistant", f"⚠️ {self.__describe(e)}")
+        if session_id is None:
+            err_msg = "Invalid or missing session ID. Please refresh the page."
+            history = self.__add(history, "assistant", f"⚠️ {err_msg}")
+            return self.__view(history, None, command, status_override="Disconnected (Invalid session)")
 
-        self.__remove_client(request)
-        return self.__view(
-            history, None, command, clear_data=True,
-            status_override="Disconnected (Closed by user)"
-        )
+        session_lock = self.__get_session_lock(session_id)
+        with session_lock:
+            client = self.__get_client(session_id)
+
+            if client is not None and client.connected:
+                try:
+                    exit_msg = ProtocolMessage("EXIT", "")
+                    history = self.__add(history, "user", "EXIT")
+                    reply = client.request(exit_msg)
+                    reply_text = f"{reply.command}: {reply.data}" if reply.data else reply.command
+                    history = self.__add(history, "assistant", reply_text)
+                except Exception as e:
+                    history = self.__add(history, "assistant", f"⚠️ {self.__describe(e)}")
+
+            self.__remove_client(session_id)
+            return self.__view(
+                history, None, command, clear_data=True,
+                status_override="Disconnected (Closed by user)"
+            )
 
     def __send(
         self,
-        command: str,
+        command: str | None,
         data: str,
         history: list,
         request: gr.Request
     ) -> list:
         """בניית הודעת פרוטוקול, שליחתה דרך NetworkClient והצגת התשובה."""
         history = list(history) if history else []
-        client = self.__get_client(request)
+        session_id = self.__get_session_id(request)
 
-        if client is None or not client.connected:
-            self.__remove_client(request)
-            err_msg = "Not connected to server. Please click Connect first."
+        if session_id is None:
+            err_msg = "Invalid or missing session ID. Please refresh the page."
             history = self.__add(history, "assistant", f"⚠️ {err_msg}")
-            return self.__view(history, None, command, status_override="Disconnected")
+            return self.__view(history, None, command, status_override="Disconnected (Invalid session)")
 
-        clean_data = (data or "") if command in Protocol.COMMANDS_WITH_DATA else ""
+        session_lock = self.__get_session_lock(session_id)
+        with session_lock:
+            client = self.__get_client(session_id)
 
-        # בדיקת תקינות קלט לפני שליחה לשרת
-        if command in Protocol.COMMANDS_WITH_DATA and not clean_data.strip():
-            err_msg = f"Command '{command}' requires data in the Data field."
-            history = self.__add(history, "assistant", f"⚠️ {err_msg}")
-            return self.__view(history, client, command, status_override="Connected")
+            if client is None or not client.connected:
+                self.__remove_client(session_id)
+                err_msg = "Not connected to server. Please click Connect first."
+                history = self.__add(history, "assistant", f"⚠️ {err_msg}")
+                return self.__view(history, None, command, status_override="Disconnected")
 
-        try:
-            msg = ProtocolMessage(command, clean_data)
-        except ProtocolError as pe:
-            err_desc = self.__describe(pe)
-            history = self.__add(history, "assistant", f"⚠️ {err_desc}")
-            return self.__view(history, client, command, status_override="Connected")
+            if not command:
+                err_msg = "Please select a command first."
+                history = self.__add(history, "assistant", f"⚠️ {err_msg}")
+                return self.__view(history, client, command, status_override="Connected")
 
-        # הצגת הבקשה בצד ימין (user)
-        user_display = f"{command} {clean_data}".strip()
-        history = self.__add(history, "user", user_display)
+            requires_data = command in Protocol.COMMANDS_WITH_DATA
+            clean_data = (data or "") if requires_data else ""
 
-        try:
-            response = client.request(msg)
+            # בדיקת תקינות קלט לפני שליחה לשרת
+            if requires_data and not clean_data.strip():
+                err_msg = f"Command '{command}' requires data in the Data field."
+                history = self.__add(history, "assistant", f"⚠️ {err_msg}")
+                return self.__view(history, client, command, status_override="Connected")
 
-            # עיצוב התשובה בצד שמאל (assistant)
-            if response.data:
-                bot_display = f"{response.command}: {response.data}"
-            else:
-                bot_display = response.command
+            try:
+                msg = ProtocolMessage(command, clean_data)
+            except ProtocolError as pe:
+                err_desc = self.__describe(pe)
+                history = self.__add(history, "assistant", f"⚠️ {err_desc}")
+                return self.__view(history, client, command, status_override="Connected")
 
-            history = self.__add(history, "assistant", bot_display)
+            # הצגת הבקשה בצד ימין (user)
+            user_display = f"{command} {clean_data}".strip()
+            history = self.__add(history, "user", user_display)
 
-            # אם המשתמש בחר EXIT מתוך רשימת הפקודות ושלח
-            if command == "EXIT" or response.command in ("BYE", "EXIT"):
-                self.__remove_client(request)
+            try:
+                response = client.request(msg)
+
+                # עיצוב התשובה בצד שמאל (assistant)
+                if response.data:
+                    bot_display = f"{response.command}: {response.data}"
+                else:
+                    bot_display = response.command
+
+                history = self.__add(history, "assistant", bot_display)
+
+                # אם המשתמש שלח EXIT או השרת החזיר BYE/EXIT
+                if command == "EXIT" or response.command in ("BYE", "EXIT"):
+                    self.__remove_client(session_id)
+                    return self.__view(
+                        history, None, command, clear_data=True,
+                        status_override="Disconnected (BYE received)"
+                    )
+
                 return self.__view(
-                    history, None, command, clear_data=True,
-                    status_override="Disconnected (EXIT sent)"
+                    history, client, command, clear_data=True,
+                    status_override="Connected"
                 )
 
-            return self.__view(
-                history, client, command, clear_data=True,
-                status_override="Connected"
-            )
+            except Exception as e:
+                err_desc = self.__describe(e)
+                history = self.__add(history, "assistant", f"⚠️ {err_desc}")
+                self.__remove_client(session_id)
+                return self.__view(
+                    history, None, command, clear_data=True,
+                    status_override="Disconnected (Connection lost)"
+                )
 
-        except Exception as e:
-            err_desc = self.__describe(e)
-            history = self.__add(history, "assistant", f"⚠️ {err_desc}")
-            self.__remove_client(request)
-            return self.__view(
-                history, None, command, clear_data=True,
-                status_override="Disconnected (Connection lost)"
-            )
-
-    def __on_command_change(self, command: str, request: gr.Request):
+    def __on_command_change(self, command: str | None, request: gr.Request):
         """עדכון זמינות שדה Data כאשר המשתמש מחליף פקודה."""
-        client = self.__get_client(request)
+        session_id = self.__get_session_id(request)
+        client = self.__get_client(session_id) if session_id is not None else None
         is_connected = client is not None and client.connected
-        requires_data = command in Protocol.COMMANDS_WITH_DATA
+        requires_data = bool(command and command in Protocol.COMMANDS_WITH_DATA)
 
         return gr.update(
             interactive=(is_connected and requires_data),
             value="",
-            placeholder="Enter text for ECHO..." if requires_data else "No data required for this command"
+            placeholder=self.__data_placeholder(command, requires_data)
         )
 
     def __clear_log(self) -> list:
@@ -402,7 +494,8 @@ class GradioClientUI:
 
     def __build(self) -> gr.Blocks:
         """בניית רכיבי המסך בעיצוב CyberVault Top Secret."""
-        default_cmd = "TIME" if "TIME" in self.USER_COMMANDS else self.USER_COMMANDS[0]
+        choices = list(self.USER_COMMANDS)
+        default_cmd = "TIME" if "TIME" in choices else (choices[0] if choices else None)
 
         with gr.Blocks(title="CYBERVAULT // SECURE TERMINAL") as demo:
             # כותרת Top Secret זוהרת
@@ -416,17 +509,17 @@ class GradioClientUI:
                     """
                     ### איך המערכת עובדת?
                     ממשק זה הוא **לקוח TCP** (צד המשתמש) המתחבר לשרת מרובה־לקוחות (`NetworkServer`).
-                    * **הפרדה בין לשוניות:** כל לשונית בדפדפן מקבלת מזהה ייחודי (`session_hash`) וחיבור TCP עצמאי משלה (`NetworkClient`), כך שלקוחות שונים יכולים לעבוד במקביל מבלי להפריע זה לזה.
-                    * **שכבות המערכת:** הממשק (Gradio) מעביר בקשות ללוגיקת הלקוח (`NetworkClient`), שמקודדת אותן לפי חוזה התקשורת (`Protocol` / `ProtocolMessage`) ושולחת לשרת.
+- **הפרדה בין לשוניות:** כל לשונית בדפדפן מקבלת מזהה ייחודי (`session_hash`) וחיבור TCP עצמאי משלה (`NetworkClient`), כך שלקוחות שונים יכולים לעבוד במקביל מבלי להפריע זה לזה.
+- **שכבות המערכת:** הממשק (Gradio) מעביר בקשות ללוגיקת הלקוח (`NetworkClient`), שמקודדת אותן לפי חוזה התקשורת (`Protocol` / `ProtocolMessage`) ושולחת לשרת.
 
                     ---
 
                     ### פירוט הפקודות הזמינות:
-                    * **`PING`** — בדיקת תקינות וזמינות החיבור מול השרת (השרת מחזיר `PONG`).
-                    * **`ECHO`** — שליחת טקסט חופשי אל השרת וקבלתו בחזרה (דורש הזנת טקסט בשדה **Data**).
-                    * **`TIME`** — קבלת התאריך והשעה הנוכחיים מהשרת.
-                    * **`CLIENTS`** — הצגת מספר הלקוחות המחוברים כרגע לשרת במקביל.
-                    * **`EXIT`** — שליחת בקשת יציאה מסודרת לשרת (השרת מחזיר `Goodbye`) וסגירת החיבור של הלשונית הנוכחית.
+- **`PING`** — בדיקת תקינות וזמינות החיבור מול השרת (השרת מחזיר `PONG`).
+- **`ECHO`** — שליחת טקסט חופשי אל השרת וקבלתו בחזרה (דורש הזנת טקסט בשדה **Data**).
+- **`TIME`** — קבלת התאריך והשעה הנוכחיים מהשרת.
+- **`CLIENTS`** — הצגת מספר הלקוחות המחוברים כרגע לשרת במקביל.
+- **`EXIT`** — שליחת בקשת יציאה מסודרת לשרת (השרת מחזיר `BYE: Goodbye`) וסגירת החיבור של הלשונית הנוכחית.
                     """,
                     elem_classes="rtl-text"
                 )
@@ -471,7 +564,7 @@ class GradioClientUI:
                 with gr.Row():
                     command_dd = gr.Dropdown(
                         label="COMMAND",
-                        choices=self.USER_COMMANDS,
+                        choices=choices,
                         value=default_cmd,
                         interactive=False,
                         scale=1
@@ -484,7 +577,8 @@ class GradioClientUI:
                     )
                     send_btn = gr.Button("📡 TRANSMIT", variant="primary", interactive=False, scale=1)
 
-            clear_btn = gr.Button("🧹 PURGE LOG", size="sm")
+            clear_btn = gr.Button("🧹 PURGE LOG", size="sm", elem_id="purge-btn")
+
             # רשימת הפקדים המשותפת לעדכוני מצב
             ui_outputs = [
                 status_box,
@@ -536,7 +630,7 @@ class GradioClientUI:
                 outputs=[chatbot]
             )
 
-            # ניקוי חיבור אוטומטי בסגירת לשונית / רענון דף (נתמך בגרסאות Gradio חדשות)
+            # ניקוי חיבור אוטומטי בסגירת לשונית / רענון דף
             if hasattr(demo, "unload"):
                 demo.unload(fn=self.__on_unload)
 
