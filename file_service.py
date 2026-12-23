@@ -4,8 +4,11 @@ import hashlib
 from pathlib import PurePosixPath
 from typing import Any, Callable
 
+# מילת פקודה from/import: מייבא את select לבניית שאילתת חיפוש הרשאות
 from sqlalchemy import select
+# מילת פקודה from/import: מייבא את חריגת בסיס הנתונים של SQLAlchemy
 from sqlalchemy.exc import SQLAlchemyError
+# מילת פקודה from/import: מייבא את Session לניהול חיבור/טרנזקציה
 from sqlalchemy.orm import Session
 
 from file_repository import FileRepository
@@ -19,12 +22,14 @@ MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MiB
 class FileServiceError(Exception):
     """חריגה עסקית עם קוד שגיאה עקבי לפרוטוקול ולשירות."""
 
+    # מילת פקודה def: מאתחלת שגיאה מותאמת עם קוד שגיאה והודעה ברורה
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
 
 
+# מילת פקודה def: פונקציית מתאם שמחברת את בדיקת ההרשאות של FileService לפונקציה has_permission
 def permission_checker_from_operations(
     session: Session,
     actor_user_id: int,
@@ -32,12 +37,14 @@ def permission_checker_from_operations(
     required_flag: str,
 ) -> bool:
     """מתאם בין FileService לבין has_permission"""
+    # מילת פקודה return: מחזירה ערך בוליאני (True/False) לפי תוצאת בדיקת ההרשאה
     return bool(has_permission(session, file_id, actor_user_id, required_flag))
 
 
 class FileService:
     """שכבת לוגיקה עסקית לניהול קבצים"""
 
+    # מילת פקודה def: מאתחלת את השירות עם Session, ריפוזיטורי ובודק הרשאות
     def __init__(
         self,
         session: Session,
@@ -48,44 +55,60 @@ class FileService:
         self.repo = repository or FileRepository(session)
         self.permission_checker = permission_checker or self._default_has_permission
 
+    # מילת פקודה @staticmethod/def: בודקת שיש מזהה משתמש מחובר ותקין, ואם לא זורקת שגיאת אימות
     @staticmethod
     def _require_authenticated(actor_user_id: int | None) -> int:
+        # מילת פקודה if/raise: אם המשתמש לא מחובר או מזהה לא תקין, זורקת FileServiceError
         if actor_user_id is None or not isinstance(actor_user_id, int) or actor_user_id <= 0:
             raise FileServiceError("NOT_AUTHENTICATED", "נדרשת התחברות משתמש תקפה")
+        # מילת פקודה return: מחזירה את מזהה המשתמש המאומת
         return actor_user_id
 
+    # מילת פקודה @staticmethod/def: מנקה ומוודאת ששם הקובץ תקין ולא מכיל נתיבים מסוכנים
     @staticmethod
     def validate_filename(filename: str) -> str:
+        # מילת פקודה if/raise: מוודאת ששם הקובץ הוא מחרוזת
         if not isinstance(filename, str):
             raise FileServiceError("INVALID_FILENAME", "שם קובץ חייב להיות מחרוזת")
         cleaned = filename.strip()
+        # מילת פקודה if/raise: חוסמת שמות ריקים או "." ו-".."
         if not cleaned or cleaned in {".", ".."}:
             raise FileServiceError("INVALID_FILENAME", "שם קובץ אינו תקין")
+        # מילת פקודה if/raise: חוסמת תווי הפרדת נתיב למניעת Path Traversal
         if "/" in cleaned or "\\" in cleaned:
             raise FileServiceError("INVALID_FILENAME", "שם קובץ אינו יכול להכיל מפרידי נתיב")
         safe_name = PurePosixPath(cleaned).name
+        # מילת פקודה if/raise: בודקת שהשם הסופי תקין ולא ארוך מ-255 תווים
         if not safe_name or safe_name in {".", ".."} or len(safe_name) > 255:
             raise FileServiceError("INVALID_FILENAME", "שם קובץ אינו תקין או ארוך מדי")
+        # מילת פקודה return: מחזירה את שם הקובץ הבטוח
         return safe_name
 
+    # מילת פקודה @staticmethod/def: בודקת שתוכן הקובץ הוא bytes, לא ריק, עד 5 MiB ותואם לגודל המוצהר
     @staticmethod
     def validate_content(content: bytes, expected_size: int | None = None) -> tuple[bytes, int]:
+        # מילת פקודה if/raise: מוודאת שהתוכן הוא טיפוס בינארי תקין
         if not isinstance(content, (bytes, bytearray, memoryview)):
             raise FileServiceError("INVALID_REQUEST", "תוכן הקובץ חייב להיות מסוג bytes")
         raw = bytes(content)
         actual_size = len(raw)
 
+        # מילת פקודה if/raise: חוסמת קובץ ריק (0 בתים)
         if actual_size <= 0:
             raise FileServiceError("INVALID_REQUEST", "לא ניתן להעלות קובץ ריק")
+        # מילת פקודה if/raise: חוסמת קובץ שחורג ממגבלת 5 MiB
         if actual_size > MAX_FILE_SIZE_BYTES:
             raise FileServiceError("FILE_TOO_LARGE", "גודל הקובץ חורג מ-5 MiB")
+        # מילת פקודה if/raise: בודקת שהגודל שהובטח תואם לגודל שהתקבל בפועל
         if expected_size is not None and expected_size != actual_size:
             raise FileServiceError(
                 "INVALID_REQUEST",
                 "הגודל המוצהר אינו תואם למספר הבתים שהתקבלו בפועל",
             )
+        # מילת פקודה return: מחזירה את הבייטים ואת הגודל שלהם
         return raw, actual_size
 
+    # מילת פקודה def: בדיקת הרשאה ברירת מחדל (בעלות או הרשאה מתאימה בטבלת FilePermission)
     def _default_has_permission(
         self,
         session: Session,
@@ -95,8 +118,10 @@ class FileService:
     ) -> bool:
         """בודק בעלות על הקובץ או הרשאה מתאימה ב-FilePermission."""
         vault_file = session.get(VaultFile, file_id)
+        # מילת פקודה if/return: אם הקובץ לא קיים אין הרשאה
         if vault_file is None:
             return False
+        # מילת פקודה if/return: בעל הקובץ מורשה תמיד
         if vault_file.owner_id == actor_user_id:
             return True
 
@@ -105,6 +130,7 @@ class FileService:
             FilePermission.user_id == actor_user_id,
         )
         perm = session.scalars(stmt).first()
+        # מילת פקודה if/return: אם אין רשומת הרשאה למשתמש אין גישה
         if perm is None:
             return False
 
@@ -113,12 +139,16 @@ class FileService:
             "edit": bool(perm.can_edit),
             "delete": bool(perm.can_delete),
         }
+        # מילת פקודה return: מחזירה את ההרשאה לפעולה המבוקשת או False
         return flag_map.get(required_flag, False)
 
+    # מילת פקודה @staticmethod/def: מחשבת האש SHA-256 לתוכן הקובץ לצורך אימות שלמות
     @staticmethod
     def compute_sha256(data: bytes) -> str:
+        # מילת פקודה return: מחזירה מחרוזת הקסדצימלית של ה-SHA-256
         return hashlib.sha256(data).hexdigest()
 
+    # מילת פקודה def: מעלה קובץ חדש אחרי אימות משתמש, שם, גודל ותיקייה, ומבצעת rollback בשגיאה
     def upload_file(
         self,
         actor_user_id: int,
@@ -136,11 +166,13 @@ class FileService:
         safe_name = self.validate_filename(filename)
         raw_bytes, size_bytes = self.validate_content(content, expected_size=expected_size)
 
+        # מילת פקודה try/except/raise: מנסה לנרמל את נתיב התיקייה וממירה שגיאת ערך לשגיאת שירות
         try:
             normalized_folder = normalize_folder_path(folder_path)
         except ValueError as exc:
             raise FileServiceError("INVALID_REQUEST", str(exc)) from exc
 
+        # מילת פקודה try: מנסה ליצור את הקובץ בבסיס הנתונים ולבצע commit אם ביקשו
         try:
             record = self.repo.create_file(
                 owner_id=user_id,
@@ -149,24 +181,32 @@ class FileService:
                 content=raw_bytes,
                 size_bytes=size_bytes,
             )
+            # מילת פקודה if: מבצעת commit קבוע רק אם auto_commit מופעל
             if auto_commit:
                 self.session.commit()
+            # מילת פקודה return: מחזירה את ה-id של הקובץ שנשמר
             return int(record.id)
+        # מילת פקודה except/raise: מבטלת שינויים חלקיים ומעבירה את FileServiceError הלאה
         except FileServiceError:
             self.repo.rollback_quietly()
             raise
+        # מילת פקודה except/raise: מבטלת שינויים בשגיאת DB וזורקת DATABASE_ERROR
         except SQLAlchemyError as exc:
             self.repo.rollback_quietly()
             raise FileServiceError("DATABASE_ERROR", "שגיאה בשמירת הקובץ בבסיס הנתונים") from exc
 
+    # מילת פקודה def: מחזירה למשתמש המחובר רשימת מטא-דאטה של הקבצים שלו בלבד
     def get_my_files(self, actor_user_id: int) -> list[dict[str, Any]]:
         """מחזיר רשימת מטא-דאטה של קבצי המשתמש המחובר בלבד (ללא content)."""
         user_id = self._require_authenticated(actor_user_id)
+        # מילת פקודה try/except/raise: שולפת את הרשימה וממירה שגיאת DB ל-DATABASE_ERROR
         try:
+            # מילת פקודה return: מחזירה את רשימת המטא-דאטה
             return self.repo.list_metadata_by_owner(user_id)
         except SQLAlchemyError as exc:
             raise FileServiceError("DATABASE_ERROR", "שגיאה בשליפת רשימת הקבצים") from exc
 
+    # מילת פקודה def: בודקת הרשאת הורדה ומחזירה קובץ כולל תוכן ו-SHA-256 לאימות
     def download_file(self, actor_user_id: int, file_id: int) -> dict[str, Any]:
         """
         מאמת התחברות, קיום קובץ ובעלות/הרשאת can_download לפני טעינת/החזרת התוכן.
@@ -174,15 +214,19 @@ class FileService:
         """
         user_id = self._require_authenticated(actor_user_id)
 
+        # מילת פקודה try: בודקת קיום קובץ והרשאה לפני החזרת התוכן
         try:
             vault_file = self.repo.get_file_by_id(file_id)
+            # מילת פקודה if/raise: אם הקובץ לא נמצא זורקת FILE_NOT_FOUND
             if vault_file is None:
                 raise FileServiceError("FILE_NOT_FOUND", "הקובץ המבוקש לא נמצא")
 
+            # מילת פקודה if/raise: אם אין הרשאת הורדה זורקת PERMISSION_DENIED
             if not self.permission_checker(self.session, user_id, file_id, "download"):
                 raise FileServiceError("PERMISSION_DENIED", "אין הרשאה להורדת קובץ זה")
 
             raw_bytes = bytes(vault_file.content)
+            # מילת פקודה return: מחזירה מילון עם פרטי הקובץ, התוכן וה-SHA-256
             return {
                 "file_id": int(vault_file.id),
                 "filename": vault_file.original_name,
@@ -190,11 +234,14 @@ class FileService:
                 "content": raw_bytes,
                 "sha256": self.compute_sha256(raw_bytes),
             }
+        # מילת פקודה except/raise: מעבירה שגיאות שירות מוכנות כפי שהן
         except FileServiceError:
             raise
+        # מילת פקודה except/raise: ממירה שגיאת DB ל-DATABASE_ERROR
         except SQLAlchemyError as exc:
             raise FileServiceError("DATABASE_ERROR", "שגיאה בהורדת הקובץ") from exc
 
+    # מילת פקודה def: משנה שם לקובץ אחרי בדיקת הרשאת edit ומבצעת rollback בשגיאה
     def rename_file(
         self,
         actor_user_id: int,
@@ -206,33 +253,42 @@ class FileService:
         user_id = self._require_authenticated(actor_user_id)
         cleaned_name = self.validate_filename(new_name)
 
+        # מילת פקודה try: מאמתת קיום והרשאה ומעדכנת את שם הקובץ
         try:
             vault_file = self.repo.get_file_by_id(file_id)
+            # מילת פקודה if/raise: אם הקובץ לא קיים זורקת FILE_NOT_FOUND
             if vault_file is None:
                 raise FileServiceError("FILE_NOT_FOUND", "הקובץ המבוקש לא נמצא")
 
+            # מילת פקודה if/raise: אם אין הרשאת עריכה זורקת PERMISSION_DENIED
             if not self.permission_checker(self.session, user_id, file_id, "edit"):
                 raise FileServiceError("PERMISSION_DENIED", "אין הרשאה לשנות שם לקובץ זה")
 
             updated = self.repo.rename_file(file_id, cleaned_name)
+            # מילת פקודה if/raise: אם העדכון לא מצא קובץ זורקת FILE_NOT_FOUND
             if updated is None:
                 raise FileServiceError("FILE_NOT_FOUND", "הקובץ המבוקש לא נמצא")
 
+            # מילת פקודה if: מבצעת commit קבוע רק אם auto_commit מופעל
             if auto_commit:
                 self.session.commit()
 
+            # מילת פקודה return: מחזירה פרטי עדכון בסיסיים של הקובץ
             return {
                 "file_id": int(updated.id),
                 "original_name": updated.original_name,
                 "updated_at": updated.updated_at,
             }
+        # מילת פקודה except/raise: מבצעת rollback ומעבירה את FileServiceError הלאה
         except FileServiceError:
             self.repo.rollback_quietly()
             raise
+        # מילת פקודה except/raise: מבצעת rollback וזורקת DATABASE_ERROR
         except SQLAlchemyError as exc:
             self.repo.rollback_quietly()
             raise FileServiceError("DATABASE_ERROR", "שגיאה בשינוי שם הקובץ") from exc
 
+    # מילת פקודה def: מוחקת קובץ והרשאותיו אחרי בדיקת הרשאת delete ומבצעת rollback בשגיאה
     def delete_file(
         self,
         actor_user_id: int,
@@ -242,24 +298,32 @@ class FileService:
         """עדיפות 2: מוחק קובץ והרשאותיו באותה טרנזקציה לאחר בדיקת בעלות או can_delete."""
         user_id = self._require_authenticated(actor_user_id)
 
+        # מילת פקודה try: מאמתת קיום והרשאה ומוחקת את הקובץ ואת הרשאותיו
         try:
             vault_file = self.repo.get_file_by_id(file_id)
+            # מילת פקודה if/raise: אם הקובץ לא קיים זורקת FILE_NOT_FOUND
             if vault_file is None:
                 raise FileServiceError("FILE_NOT_FOUND", "הקובץ המבוקש לא נמצא")
 
+            # מילת פקודה if/raise: אם אין הרשאת מחיקה זורקת PERMISSION_DENIED
             if not self.permission_checker(self.session, user_id, file_id, "delete"):
                 raise FileServiceError("PERMISSION_DENIED", "אין הרשאה למחוק קובץ זה")
 
             deleted = self.repo.delete_file_and_permissions(file_id)
+            # מילת פקודה if/raise: אם המחיקה לא מצאה קובץ זורקת FILE_NOT_FOUND
             if not deleted:
                 raise FileServiceError("FILE_NOT_FOUND", "הקובץ המבוקש לא נמצא")
 
+            # מילת פקודה if: מבצעת commit קבוע רק אם auto_commit מופעל
             if auto_commit:
                 self.session.commit()
+            # מילת פקודה return: מחזירה True אם המחיקה הצליחה
             return True
+        # מילת פקודה except/raise: מבצעת rollback ומעבירה את FileServiceError הלאה
         except FileServiceError:
             self.repo.rollback_quietly()
             raise
+        # מילת פקודה except/raise: מבצעת rollback וזורקת DATABASE_ERROR
         except SQLAlchemyError as exc:
             self.repo.rollback_quietly()
             raise FileServiceError("DATABASE_ERROR", "שגיאה במחיקת הקובץ") from exc
