@@ -12,6 +12,10 @@ from permission_service import (
     permission_checker
 )
 from file_service import FileService, FileServiceError
+import json
+from sqlalchemy.orm import sessionmaker
+from session_manager import SessionManager
+from permission_router import PermissionRequestRouter
 
 
 # יצירת בסיס נתונים זמני ונפרד לבדיקות
@@ -254,3 +258,219 @@ def test_file_service_integration(setup_permissions):
     # ניסיון הורדה נוסף חייב להידחות
     with pytest.raises(FileServiceError):
         file_service.download_file(guest_id, file_id)
+
+# בדיקה 11 - משתמש לא פעיל אינו מורשה לפעול
+def test_inactive_user(setup_permissions):
+    session, service, owner_id, _, file_id = setup_permissions
+
+    owner = session.get(User, owner_id)
+    owner.is_active = False
+    session.commit()
+
+    assert service.has_permission(
+        owner_id, file_id, "download"
+    ) is False
+
+
+# בדיקה 12 - רק הבעלים יכול לבטל הרשאה
+def test_non_owner_cannot_revoke(setup_permissions):
+    _, service, owner_id, guest_id, file_id = setup_permissions
+
+    service.share_file(
+        owner_id,
+        file_id,
+        "bob",
+        {"can_view": True},
+        auto_commit=True
+    )
+
+    with pytest.raises(PermissionServiceError) as exc:
+        service.revoke_permission(
+            guest_id, file_id, "bob"
+        )
+
+    assert exc.value.code == "PERMISSION_DENIED"
+
+    assert service.has_permission(
+        guest_id, file_id, "view"
+    ) is True
+
+
+# בדיקה 13 - ניסיון לשתף עם משתמש שאינו קיים
+def test_share_with_missing_user(setup_permissions):
+    _, service, owner_id, _, file_id = setup_permissions
+
+    with pytest.raises(PermissionServiceError) as exc:
+        service.share_file(
+            owner_id,
+            file_id,
+            "missing_user",
+            {"can_view": True}
+        )
+
+    assert exc.value.code == "USER_NOT_FOUND"
+
+
+# בדיקה 14 - ניסיון גישה לקובץ שאינו קיים
+def test_missing_file(setup_permissions):
+    _, service, owner_id, _, _ = setup_permissions
+
+    assert service.has_permission(
+        owner_id, 999999, "download"
+    ) is False
+
+    with pytest.raises(PermissionServiceError) as exc:
+        service.get_file_permissions(
+            owner_id, 999999
+        )
+
+    assert exc.value.code == "FILE_NOT_FOUND"
+
+
+# בדיקה 15 - משתמש ללא התחברות אינו יכול להציג קבצים
+def test_unauthenticated_user(setup_permissions):
+    _, service, _, _, _ = setup_permissions
+
+    with pytest.raises(PermissionServiceError) as exc:
+        service.list_shared_files(None)
+
+    assert exc.value.code == "NOT_AUTHENTICATED"
+
+# יצירת מנתב ומצבי התחברות נפרדים לצורך הבדיקות
+@pytest.fixture
+def setup_router(setup_permissions):
+    session, service, owner_id, guest_id, file_id = setup_permissions
+
+    manager = SessionManager()
+
+    owner_session = manager.create_session()
+    guest_session = manager.create_session()
+
+    manager.authenticate(owner_session, owner_id, "alice")
+    manager.authenticate(guest_session, guest_id, "bob")
+
+    router = PermissionRequestRouter(
+        manager,
+        sessionmaker(bind=session.get_bind())
+    )
+
+    return router, manager, owner_session, guest_session, file_id
+
+
+# בדיקה 16 - חסימת בקשה לאחר התנתקות
+def test_router_logout(setup_router):
+    router, manager, owner_session, _, file_id = setup_router
+
+    manager.logout(owner_session)
+
+    result = router.handle(
+        "GET_FILE_PERMISSIONS",
+        {"file_id": file_id},
+        owner_session
+    )
+
+    assert result["status"] == "error"
+    assert result["error_code"] == "NOT_AUTHENTICATED"
+
+
+# בדיקה 17 - תהליך שיתוף וביטול הרשאה מלא
+def test_router_share_and_revoke(setup_router):
+    router, _, owner_session, guest_session, file_id = setup_router
+
+    result = router.handle(
+        "SHARE_FILE",
+        {
+            "file_id": file_id,
+            "target_username": "bob",
+            "permissions": {
+                "can_view": True,
+                "can_download": True
+            }
+        },
+        owner_session
+    )
+
+    assert result["status"] == "success"
+
+    shared_files = router.handle(
+        "LIST_SHARED_FILES", {}, guest_session
+    )
+
+    assert shared_files["status"] == "success"
+    assert len(shared_files["data"]["files"]) == 1
+
+    # וידוא שהתשובה ניתנת להמרה ל-JSON
+    assert isinstance(json.dumps(shared_files), str)
+
+    permissions = router.handle(
+        "GET_FILE_PERMISSIONS",
+        {"file_id": file_id},
+        owner_session
+    )
+
+    assert permissions["data"]["permissions"][0]["username"] == "bob"
+
+    result = router.handle(
+        "REVOKE_PERMISSION",
+        {"file_id": file_id, "target_username": "bob"},
+        owner_session
+    )
+
+    assert result["data"]["revoked"] is True
+
+    shared_files = router.handle(
+        "LIST_SHARED_FILES", {}, guest_session
+    )
+
+    assert shared_files["data"]["files"] == []
+
+
+# בדיקה 18 - מניעת התחזות למשתמש אחר
+def test_router_fake_identity(setup_router):
+    router, manager, owner_session, guest_session, file_id = setup_router
+
+    owner_id = manager.get_authenticated_user_id(owner_session)
+
+    result = router.handle(
+        "GET_FILE_PERMISSIONS",
+        {
+            "file_id": file_id,
+            "actor_user_id": owner_id
+        },
+        guest_session
+    )
+
+    assert result["status"] == "error"
+    assert result["error_code"] == "INVALID_REQUEST"
+
+
+# בדיקה 19 - הפרדת הרשאות בין משתמשים מחוברים
+def test_router_separate_users(setup_router):
+    router, _, owner_session, guest_session, file_id = setup_router
+
+    owner_result = router.handle(
+        "GET_FILE_PERMISSIONS",
+        {"file_id": file_id},
+        owner_session
+    )
+
+    guest_result = router.handle(
+        "GET_FILE_PERMISSIONS",
+        {"file_id": file_id},
+        guest_session
+    )
+
+    assert owner_result["status"] == "success"
+    assert guest_result["error_code"] == "PERMISSION_DENIED"
+
+
+# בדיקה 20 - טיפול בנתוני בקשה לא תקינים
+def test_router_invalid_json(setup_router):
+    router, _, owner_session, _, _ = setup_router
+
+    result = router.handle(
+        "SHARE_FILE", "{invalid", owner_session
+    )
+
+    assert result["status"] == "error"
+    assert result["error_code"] == "INVALID_REQUEST"
