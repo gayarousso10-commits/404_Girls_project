@@ -14,7 +14,17 @@ from sqlalchemy.orm import Session
 from file_repository import FileRepository
 from folder_utils import normalize_folder_path
 from models import FilePermission, VaultFile
-from permission_operations import has_permission
+
+try:
+    from permission_service import (
+        PermissionService as _ExternalPermissionService,
+        PermissionServiceError as _ExternalPermissionServiceError,
+        permission_checker as _external_permission_checker,
+    )
+except ImportError:  # pragma: no cover
+    _ExternalPermissionService = None  # type: ignore[assignment]
+    _ExternalPermissionServiceError = None  # type: ignore[assignment]
+    _external_permission_checker = None  # type: ignore[assignment]
 
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MiB
 
@@ -29,16 +39,25 @@ class FileServiceError(Exception):
         self.message = message
 
 
-# מילת פקודה def: פונקציית מתאם שמחברת את בדיקת ההרשאות של FileService לפונקציה has_permission
-def permission_checker_from_operations(
+# מילת פקודה def: פונקציית מתאם שמחברת את FileService לבודק ההרשאות של permission_service
+def permission_checker_from_service(
     session: Session,
     actor_user_id: int,
     file_id: int,
     required_flag: str,
 ) -> bool:
-    """מתאם בין FileService לבין has_permission"""
-    # מילת פקודה return: מחזירה ערך בוליאני (True/False) לפי תוצאת בדיקת ההרשאה
-    return bool(has_permission(session, file_id, actor_user_id, required_flag))
+    """מתאם בין FileService לבין PermissionService/permission_checker של תלמידה 3."""
+    if _external_permission_checker is not None:
+        return bool(
+            _external_permission_checker(session, actor_user_id, file_id, required_flag)
+        )
+    if _ExternalPermissionService is not None:
+        return bool(
+            _ExternalPermissionService(session).has_permission(
+                actor_user_id, file_id, required_flag
+            )
+        )
+    raise FileServiceError("DATABASE_ERROR", "מודול ההרשאות אינו זמין")
 
 
 class FileService:
@@ -53,7 +72,11 @@ class FileService:
     ) -> None:
         self.session = session
         self.repo = repository or FileRepository(session)
-        self.permission_checker = permission_checker or self._default_has_permission
+        self.permission_checker = (
+            permission_checker
+            or _external_permission_checker
+            or self._default_has_permission
+        )
 
     # מילת פקודה @staticmethod/def: בודקת שיש מזהה משתמש מחובר ותקין, ואם לא זורקת שגיאת אימות
     @staticmethod
@@ -135,12 +158,43 @@ class FileService:
             return False
 
         flag_map = {
-            "download": bool(perm.can_download),
-            "edit": bool(perm.can_edit),
-            "delete": bool(perm.can_delete),
+            "view": bool(perm.can_view),
+            "download": bool(perm.can_view and perm.can_download),
+            "edit": bool(perm.can_view and perm.can_edit),
+            "delete": bool(perm.can_view and perm.can_delete),
         }
         # מילת פקודה return: מחזירה את ההרשאה לפעולה המבוקשת או False
         return flag_map.get(required_flag, False)
+
+    # מילת פקודה def: מפעילה את בודק ההרשאות וממירה שגיאות הרשאה לקודי FileServiceError עקביים
+    def _check_permission_or_raise(
+        self,
+        actor_user_id: int,
+        file_id: int,
+        required_flag: str,
+        denied_message: str,
+    ) -> None:
+        try:
+            allowed = bool(
+                self.permission_checker(self.session, actor_user_id, file_id, required_flag)
+            )
+        except FileServiceError:
+            raise
+        except Exception as exc:
+            if (
+                _ExternalPermissionServiceError is not None
+                and isinstance(exc, _ExternalPermissionServiceError)
+            ):
+                code = getattr(exc, "code", "PERMISSION_DENIED")
+                if code == "NOT_AUTHENTICATED":
+                    raise FileServiceError("NOT_AUTHENTICATED", str(exc)) from exc
+                if code == "FILE_NOT_FOUND":
+                    raise FileServiceError("FILE_NOT_FOUND", str(exc)) from exc
+                raise FileServiceError("PERMISSION_DENIED", denied_message) from exc
+            raise
+
+        if not allowed:
+            raise FileServiceError("PERMISSION_DENIED", denied_message)
 
     # מילת פקודה @staticmethod/def: מחשבת האש SHA-256 לתוכן הקובץ לצורך אימות שלמות
     @staticmethod
@@ -221,9 +275,9 @@ class FileService:
             if vault_file is None:
                 raise FileServiceError("FILE_NOT_FOUND", "הקובץ המבוקש לא נמצא")
 
-            # מילת פקודה if/raise: אם אין הרשאת הורדה זורקת PERMISSION_DENIED
-            if not self.permission_checker(self.session, user_id, file_id, "download"):
-                raise FileServiceError("PERMISSION_DENIED", "אין הרשאה להורדת קובץ זה")
+            self._check_permission_or_raise(
+                user_id, file_id, "download", "אין הרשאה להורדת קובץ זה"
+            )
 
             raw_bytes = bytes(vault_file.content)
             # מילת פקודה return: מחזירה מילון עם פרטי הקובץ, התוכן וה-SHA-256
@@ -260,9 +314,9 @@ class FileService:
             if vault_file is None:
                 raise FileServiceError("FILE_NOT_FOUND", "הקובץ המבוקש לא נמצא")
 
-            # מילת פקודה if/raise: אם אין הרשאת עריכה זורקת PERMISSION_DENIED
-            if not self.permission_checker(self.session, user_id, file_id, "edit"):
-                raise FileServiceError("PERMISSION_DENIED", "אין הרשאה לשנות שם לקובץ זה")
+            self._check_permission_or_raise(
+                user_id, file_id, "edit", "אין הרשאה לשנות שם לקובץ זה"
+            )
 
             updated = self.repo.rename_file(file_id, cleaned_name)
             # מילת פקודה if/raise: אם העדכון לא מצא קובץ זורקת FILE_NOT_FOUND
@@ -305,9 +359,9 @@ class FileService:
             if vault_file is None:
                 raise FileServiceError("FILE_NOT_FOUND", "הקובץ המבוקש לא נמצא")
 
-            # מילת פקודה if/raise: אם אין הרשאת מחיקה זורקת PERMISSION_DENIED
-            if not self.permission_checker(self.session, user_id, file_id, "delete"):
-                raise FileServiceError("PERMISSION_DENIED", "אין הרשאה למחוק קובץ זה")
+            self._check_permission_or_raise(
+                user_id, file_id, "delete", "אין הרשאה למחוק קובץ זה"
+            )
 
             deleted = self.repo.delete_file_and_permissions(file_id)
             # מילת פקודה if/raise: אם המחיקה לא מצאה קובץ זורקת FILE_NOT_FOUND
