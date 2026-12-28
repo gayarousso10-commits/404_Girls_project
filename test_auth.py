@@ -12,23 +12,9 @@ for candidate in [ROOT_DIR, ROOT_DIR / "server", ROOT_DIR / "repositories", ROOT
 
 from database import Base
 import models  # noqa: F401  # מבטיח שטבלת User תירשם ב-Base.metadata
-
-# ייבוא גמיש שיעבוד בין אם הקבצים נמצאים בשורש הפרויקט ובין אם בתיקיות משנה
-try:
-    from user_repository import UserRepository
-except ImportError:
-    from repositories.user_repository import UserRepository
-
-try:
-    from auth_service import AuthService, AuthError
-except ImportError:
-    from services.auth_service import AuthService, AuthError
-
-try:
-    from session_manager import SessionManager, SessionState
-except ImportError:
-    from server.session_manager import SessionManager, SessionState
-
+from user_repository import UserRepository
+from auth_service import AuthService, AuthError
+from session_manager import SessionManager, SessionState
 
 @pytest.fixture
 def session_factory():
