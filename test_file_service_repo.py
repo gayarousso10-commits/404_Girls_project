@@ -9,11 +9,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from file_repository import FileRepository
 from file_service import FileService, FileServiceError, MAX_FILE_SIZE_BYTES
+from folder_utils import normalize_folder_path
 from models import Base, FilePermission, VaultFile
 
 try:
     from models import User
-except ImportError:
+except ImportError:  # pragma: no cover
     User = None  # type: ignore[assignment]
 
 
@@ -31,12 +32,13 @@ def session() -> Session:
         engine.dispose()
 
 
-def _create_user_if_needed(session: Session, user_id: int, username: str, is_active: bool = True) -> int:
-    """יוצר רשומת משתמש אם מודל User קיים ב-models.py, אחרת מחזיר את המזהה המבוקש."""
+def _create_user_if_needed(
+    db: Session, user_id: int, username: str, is_active: bool = True
+) -> int:
     if User is None:
         return user_id
 
-    existing = session.get(User, user_id)
+    existing = db.get(User, user_id)
     if existing is not None:
         return int(existing.id)
 
@@ -49,13 +51,13 @@ def _create_user_if_needed(session: Session, user_id: int, username: str, is_act
         kwargs["is_active"] = is_active
 
     user = User(**kwargs)
-    session.add(user)
-    session.flush()
+    db.add(user)
+    db.flush()
     return int(user.id)
 
 
 def _grant_permission(
-    session: Session,
+    db: Session,
     *,
     file_id: int,
     user_id: int,
@@ -72,14 +74,10 @@ def _grant_permission(
         can_edit=can_edit,
         can_delete=can_delete,
     )
-    session.add(perm)
-    session.flush()
+    db.add(perm)
+    db.flush()
     return perm
 
-
-# ---------------------------------------------------------------------------
-# 1. בדיקות העלאה וולידציה (upload_file / validate_filename / validate_content)
-# ---------------------------------------------------------------------------
 
 def test_upload_and_download_owner_roundtrip(session: Session) -> None:
     owner_id = _create_user_if_needed(session, 1, "alice")
@@ -112,7 +110,10 @@ def test_upload_requires_authentication(session: Session) -> None:
     assert exc.value.code == "NOT_AUTHENTICATED"
 
 
-@pytest.mark.parametrize("bad_name", ["", "   ", ".", "..", "../secret.txt", "a/b.txt", r"a\b.txt", "a" * 256])
+@pytest.mark.parametrize(
+    "bad_name",
+    ["", "   ", ".", "..", "../secret.txt", "a/b.txt", r"a\b.txt", "a" * 256],
+)
 def test_upload_rejects_invalid_filenames(session: Session, bad_name: str) -> None:
     owner_id = _create_user_if_needed(session, 1, "alice")
     service = FileService(session)
@@ -146,10 +147,6 @@ def test_upload_rejects_mismatched_expected_size(session: Session) -> None:
     assert exc.value.code == "INVALID_REQUEST"
 
 
-# ---------------------------------------------------------------------------
-# 2. בדיקות רשימת קבצים (get_my_files - ללא content BLOB)
-# ---------------------------------------------------------------------------
-
 def test_get_my_files_returns_only_owner_metadata_without_content(session: Session) -> None:
     alice = _create_user_if_needed(session, 1, "alice")
     bob = _create_user_if_needed(session, 2, "bob")
@@ -160,17 +157,14 @@ def test_get_my_files_returns_only_owner_metadata_without_content(session: Sessi
 
     files = service.get_my_files(alice)
     assert len(files) == 1
-    item = files[0]
-    assert item["file_id"] == f1
-    assert item["original_name"] == "alice1.txt"
-    assert "content" not in item
+    assert files[0]["file_id"] == f1
+    assert files[0]["original_name"] == "alice1.txt"
+    assert "content" not in files[0]
 
 
-# ---------------------------------------------------------------------------
-# 3. בדיקות הרשאות (download / rename / delete)
-# ---------------------------------------------------------------------------
-
-def test_download_denied_without_permission_and_allowed_with_view_and_download(session: Session) -> None:
+def test_download_denied_without_permission_and_allowed_with_view_and_download(
+    session: Session,
+) -> None:
     alice = _create_user_if_needed(session, 1, "alice")
     bob = _create_user_if_needed(session, 2, "bob")
     service = FileService(session)
@@ -240,21 +234,20 @@ def test_file_not_found_errors(session: Session) -> None:
         lambda: service.download_file(alice, 9999),
         lambda: service.rename_file(alice, 9999, "x.txt"),
         lambda: service.delete_file(alice, 9999),
+        lambda: service.get_file_details(alice, 9999),
     ):
         with pytest.raises(FileServiceError) as exc:
             action()
         assert exc.value.code == "FILE_NOT_FOUND"
 
 
-# ---------------------------------------------------------------------------
-# 4. בדיקת הזרקת permission_checker מותאם (אינטגרציה / משתמש לא פעיל)
-# ---------------------------------------------------------------------------
-
 def test_custom_permission_checker_is_respected(session: Session) -> None:
     alice = _create_user_if_needed(session, 1, "alice")
     calls: list[tuple[int, int, str]] = []
 
-    def deny_all_checker(db: Session, actor_user_id: int, file_id: int, required_flag: str) -> bool:
+    def deny_all_checker(
+        db: Session, actor_user_id: int, file_id: int, required_flag: str
+    ) -> bool:
         calls.append((actor_user_id, file_id, required_flag))
         return False
 
@@ -272,14 +265,96 @@ def test_move_file_repository_helper(session: Session) -> None:
     repo = FileRepository(session)
     record = repo.create_file(
         owner_id=alice,
-        original_name="move.txt",
-        folder_path="/",
-        content=b"abc",
-        size_bytes=3,
+        original_name="move_me.txt",
+        folder_path="/root",
+        content=b"payload",
+        size_bytes=7,
     )
     session.commit()
-    moved = repo.move_file(record.id, "/archive")
+
+    moved = repo.move_file(int(record.id), "/archive")
+    session.commit()
     assert moved is not None
-    session.refresh(moved)
     assert moved.folder_path == "/archive"
     assert moved.updated_at is not None
+
+
+def test_search_and_sort_files_filters_and_orders(session: Session) -> None:
+    alice = _create_user_if_needed(session, 1, "alice")
+    bob = _create_user_if_needed(session, 2, "bob")
+    service = FileService(session)
+
+    service.upload_file(alice, "report_small.txt", b"a", folder_path="/docs", auto_commit=True)
+    service.upload_file(
+        alice, "report_large.txt", b"a" * 10, folder_path="/docs", auto_commit=True
+    )
+    service.upload_file(alice, "notes.txt", b"a" * 5, folder_path="/other", auto_commit=True)
+    service.upload_file(bob, "report_bob.txt", b"a" * 20, folder_path="/docs", auto_commit=True)
+
+    results = service.search_and_sort_files(
+        alice,
+        query_text="report",
+        folder_path="/docs",
+        sort_by="size",
+        sort_dir="desc",
+    )
+    assert [item["original_name"] for item in results] == [
+        "report_large.txt",
+        "report_small.txt",
+    ]
+    assert all("content" not in item for item in results)
+
+    with pytest.raises(FileServiceError) as exc:
+        service.search_and_sort_files(alice, sort_by="invalid_col")
+    assert exc.value.code == "INVALID_REQUEST"
+
+
+def test_get_file_details_owner_and_permission_enforcement(session: Session) -> None:
+    alice = _create_user_if_needed(session, 1, "alice")
+    bob = _create_user_if_needed(session, 2, "bob")
+    service = FileService(session)
+
+    file_id = service.upload_file(
+        alice, "secret.pdf", b"123456", folder_path="/work", auto_commit=True
+    )
+
+    details = service.get_file_details(alice, file_id)
+    assert details["file_id"] == file_id
+    assert details["original_name"] == "secret.pdf"
+    assert details["folder_path"] == normalize_folder_path("/work")
+    assert details["size_bytes"] == 6
+    assert "content" not in details
+
+    with pytest.raises(FileServiceError) as exc:
+        service.get_file_details(bob, file_id)
+    assert exc.value.code == "PERMISSION_DENIED"
+
+    _grant_permission(session, file_id=file_id, user_id=bob, can_view=True)
+    session.commit()
+    assert service.get_file_details(bob, file_id)["file_id"] == file_id
+
+
+def test_get_storage_stats_aggregates_by_folder(session: Session) -> None:
+    alice = _create_user_if_needed(session, 1, "alice")
+    service = FileService(session)
+
+    service.upload_file(alice, "a.txt", b"123", folder_path="/docs", auto_commit=True)
+    service.upload_file(alice, "b.txt", b"12345", folder_path="/docs", auto_commit=True)
+    service.upload_file(alice, "c.txt", b"12", folder_path="/imgs", auto_commit=True)
+
+    stats = service.get_storage_stats(alice)
+    assert stats["owner_id"] == alice
+    assert stats["total_files"] == 3
+    assert stats["total_bytes"] == 10
+    assert stats["by_folder"] == [
+        {
+            "folder_path": normalize_folder_path("/docs"),
+            "file_count": 2,
+            "total_bytes": 8,
+        },
+        {
+            "folder_path": normalize_folder_path("/imgs"),
+            "file_count": 1,
+            "total_bytes": 2,
+        },
+    ]
