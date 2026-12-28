@@ -112,8 +112,13 @@ class FileRepository:
         if result.rowcount == 0:
             return None
         self.session.flush()
-        # מילת פקודה return: מחזירה את הרשומה המעודכנת אחרי השליפה מחדש
-        return self.get_file_by_id(file_id)
+        # מילת פקודה return: שולפת מחדש עם populate_existing כדי לדרוס ערכים ישנים ב-identity map
+        stmt_refreshed = (
+            select(self.vault_file_cls)
+            .where(self.vault_file_cls.id == file_id)
+            .execution_options(populate_existing=True)
+        )
+        return self.session.scalars(stmt_refreshed).first()
 
     # מילת פקודה def: מגדירה פונקציה שמבטלת שינויים פתוחים בטרנזקציה ומבלעת שגיאת DB אם קרתה
     def rollback_quietly(self) -> None:

@@ -240,9 +240,10 @@ class FileService:
                 self.session.commit()
             # מילת פקודה return: מחזירה את ה-id של הקובץ שנשמר
             return int(record.id)
-        # מילת פקודה except/raise: מבטלת שינויים חלקיים ומעבירה את FileServiceError הלאה
-        except FileServiceError:
-            self.repo.rollback_quietly()
+        # מילת פקודה except/raise: מבטלת שינויים חלקיים רק בכשל DB ומעבירה את FileServiceError הלאה
+        except FileServiceError as exc:
+            if exc.code == "DATABASE_ERROR":
+                self.repo.rollback_quietly()
             raise
         # מילת פקודה except/raise: מבטלת שינויים בשגיאת DB וזורקת DATABASE_ERROR
         except SQLAlchemyError as exc:
@@ -295,7 +296,7 @@ class FileService:
         except SQLAlchemyError as exc:
             raise FileServiceError("DATABASE_ERROR", "שגיאה בהורדת הקובץ") from exc
 
-    # מילת פקודה def: משנה שם לקובץ אחרי בדיקת הרשאת edit ומבצעת rollback בשגיאה
+    # מילת פקודה def: משנה שם לקובץ אחרי בדיקת הרשאת edit ומבצעת rollback רק בשגיאת DB
     def rename_file(
         self,
         actor_user_id: int,
@@ -333,16 +334,17 @@ class FileService:
                 "original_name": updated.original_name,
                 "updated_at": updated.updated_at,
             }
-        # מילת פקודה except/raise: מבצעת rollback ומעבירה את FileServiceError הלאה
-        except FileServiceError:
-            self.repo.rollback_quietly()
+        # מילת פקודה except/raise: מבצעת rollback רק בכשל DB ומעבירה את FileServiceError הלאה
+        except FileServiceError as exc:
+            if exc.code == "DATABASE_ERROR":
+                self.repo.rollback_quietly()
             raise
-        # מילת פקודה except/raise: מבצעת rollback וזורקת DATABASE_ERROR
+        # מילת פקודה except/raise: מבצעת rollback בשגיאת DB וזורקת DATABASE_ERROR
         except SQLAlchemyError as exc:
             self.repo.rollback_quietly()
             raise FileServiceError("DATABASE_ERROR", "שגיאה בשינוי שם הקובץ") from exc
 
-    # מילת פקודה def: מוחקת קובץ והרשאותיו אחרי בדיקת הרשאת delete ומבצעת rollback בשגיאה
+    # מילת פקודה def: מוחקת קובץ והרשאותיו אחרי בדיקת הרשאת delete ומבצעת rollback רק בשגיאת DB
     def delete_file(
         self,
         actor_user_id: int,
@@ -373,11 +375,12 @@ class FileService:
                 self.session.commit()
             # מילת פקודה return: מחזירה True אם המחיקה הצליחה
             return True
-        # מילת פקודה except/raise: מבצעת rollback ומעבירה את FileServiceError הלאה
-        except FileServiceError:
-            self.repo.rollback_quietly()
+        # מילת פקודה except/raise: מבצעת rollback רק בכשל DB ומעבירה את FileServiceError הלאה
+        except FileServiceError as exc:
+            if exc.code == "DATABASE_ERROR":
+                self.repo.rollback_quietly()
             raise
-        # מילת פקודה except/raise: מבצעת rollback וזורקת DATABASE_ERROR
+        # מילת פקודה except/raise: מבצעת rollback בשגיאת DB וזורקת DATABASE_ERROR
         except SQLAlchemyError as exc:
             self.repo.rollback_quietly()
             raise FileServiceError("DATABASE_ERROR", "שגיאה במחיקת הקובץ") from exc
